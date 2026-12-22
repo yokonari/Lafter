@@ -47,6 +47,8 @@ const SEARCH_BASE_URL = "https://www.googleapis.com/youtube/v3/search";
 const MAX_RESULTS_PER_PAGE = 50;
 const MAX_VIDEOS_TO_SAVE = 300; // API が大量件数を返しても保存・分類処理は300件に丁寧に制限します。
 const ABSOLUTE_MAX_PAGES = 6; // ユーザー指定のページ数上限（安全策）
+// D1 の1クエリ100パラメータ制限内で、8項目ずつ登録します。
+const VIDEO_INSERT_BATCH_SIZE = 10;
 
 export function registerPostChannelSearch<
   E extends import("hono").Env,
@@ -189,6 +191,7 @@ export function registerPostChannelSearch<
         error: 0
       };
 
+      const pendingVideos: (typeof videos.$inferInsert)[] = [];
       for (const item of limitedVideoItems) {
         if (!item.videoId || !item.channelId) continue;
         const resolvedTitle = item.channelTitle || channelTitleFallback;
@@ -200,19 +203,17 @@ export function registerPostChannelSearch<
         }
 
         try {
-          const exists = await videoExists(db, item.videoId);
-          if (exists) {
-            skipStats.exists++;
-            continue;
-          }
           await ensureChannel(db, ensuredChannels, item.channelId, resolvedTitle);
-          await insertVideo(db, {
+          pendingVideos.push({
             id: item.videoId,
             title: item.title,
             channelId: item.channelId,
-            publishedAt: item.publishedAt,
+            publishedAt: item.publishedAt ?? null,
+            status: 0,
+            reportStatus: 0,
+            lastCheckedAt: new Date().toISOString(),
+            randomKey: Math.random(),
           });
-          summary.videosInserted += 1;
         } catch (error) {
           skipStats.error++;
           if (isUniqueConstraintError(error)) {
@@ -224,6 +225,31 @@ export function registerPostChannelSearch<
             `video ${item.videoId}: ${(error as Error)?.message ?? "動画情報の保存に失敗しました。"
             }`,
           );
+        }
+      }
+      // 主キーの競合はDBでスキップし、登録済み動画への個別照会を省きます。
+      for (let i = 0; i < pendingVideos.length; i += VIDEO_INSERT_BATCH_SIZE) {
+        const batch = pendingVideos.slice(i, i + VIDEO_INSERT_BATCH_SIZE);
+        try {
+          const inserted = await insertVideos(db, batch);
+          summary.videosInserted += inserted;
+          skipStats.exists += batch.length - inserted;
+        } catch (error) {
+          // 一部の動画の制約違反で正常な動画まで登録できなくなることを防ぎます。
+          console.warn("[channel-search] 一括登録に失敗したため個別に再試行します。", error);
+          for (const row of batch) {
+            try {
+              const inserted = await insertVideos(db, [row]);
+              summary.videosInserted += inserted;
+              skipStats.exists += 1 - inserted;
+            } catch (individualError) {
+              skipStats.error++;
+              logSqlError(individualError);
+              summary.errors.push(
+                `video ${row.id}: ${(individualError as Error)?.message ?? "動画情報の保存に失敗しました。"}`,
+              );
+            }
+          }
         }
       }
       console.log(`[channel-search] 動画登録 success=${summary.videosInserted} skipped(channel=${skipStats.channelFilter}, video=${skipStats.videoFilter}, exists=${skipStats.exists}, error=${skipStats.error})`);
@@ -454,39 +480,13 @@ async function insertChannel(
   });
 }
 
-async function videoExists(db: DatabaseClient, videoId: string): Promise<boolean> {
-  const rows = await db
-    .select({ id: videos.id })
-    .from(videos)
-    .where(eq(videos.id, videoId))
-    .limit(1);
-  return rows.length > 0;
+async function insertVideos(db: DatabaseClient, rows: (typeof videos.$inferInsert)[]) {
+  const inserted = await db.insert(videos)
+    .values(rows)
+    .onConflictDoNothing({ target: videos.id })
+    .returning({ id: videos.id });
+  return inserted.length;
 }
-
-async function insertVideo(
-  db: DatabaseClient,
-  input: {
-    id: string;
-    title: string;
-    channelId: string;
-    publishedAt?: string;
-  },
-) {
-  await db.insert(videos).values({
-    id: input.id,
-    title: input.title,
-    channelId: input.channelId,
-    publishedAt: input.publishedAt ?? null,
-    status: 0,
-    // report_status カラムも確実に 0 へ初期化し、NOT NULL 制約違反を丁寧に防ぎます。
-    reportStatus: 0,
-    lastCheckedAt: new Date().toISOString(),
-    // 固定乱数を保存し、ランダム抽出をインデックス検索にします。
-    randomKey: Math.random(),
-  });
-}
-
-
 
 function shouldSkipVideo(title: string): boolean {
   const normalized = title.toLowerCase();
